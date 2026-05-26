@@ -569,13 +569,44 @@ async function loadMoreBills() {
   renderMonthTabs();
 }
 
+const THAI_MONTH_MAP = {
+  'มกราคม':1,'ม.ค.':1,'ม.ค':1,'มค':1,
+  'กุมภาพันธ์':2,'ก.พ.':2,'ก.พ':2,'กพ':2,
+  'มีนาคม':3,'มี.ค.':3,'มี.ค':3,'มีค':3,
+  'เมษายน':4,'เม.ย.':4,'เม.ย':4,'เมย':4,
+  'พฤษภาคม':5,'พ.ค.':5,'พ.ค':5,'พค':5,
+  'มิถุนายน':6,'มิ.ย.':6,'มิ.ย':6,'มิย':6,
+  'กรกฎาคม':7,'ก.ค.':7,'ก.ค':7,'กค':7,
+  'สิงหาคม':8,'ส.ค.':8,'ส.ค':8,'สค':8,
+  'กันยายน':9,'ก.ย.':9,'ก.ย':9,'กย':9,
+  'ตุลาคม':10,'ต.ค.':10,'ต.ค':10,'ตค':10,
+  'พฤศจิกายน':11,'พ.ย.':11,'พ.ย':11,'พย':11,
+  'ธันวาคม':12,'ธ.ค.':12,'ธ.ค':12,'ธค':12
+};
+function monthSortKey(bill) {
+  const label = String(bill?.month_label || '').trim();
+  // Thai month + year: "มกราคม 2568" / "ม.ค. 2568"
+  const m = label.match(/([ก-๙.]+)\s*(\d{4})/);
+  if (m && THAI_MONTH_MAP[m[1]]) {
+    let year = parseInt(m[2], 10);
+    if (year > 2400) year -= 543;
+    return year * 12 + THAI_MONTH_MAP[m[1]];
+  }
+  // ISO-ish: "2025-01" / "2025/01"
+  const iso = label.match(/(\d{4})[-/](\d{1,2})/);
+  if (iso) return parseInt(iso[1],10) * 12 + parseInt(iso[2],10);
+  // Fallback: issued_at
+  const d = new Date(bill?.issued_at);
+  return isNaN(d) ? 0 : d.getFullYear() * 12 + d.getMonth() + 1;
+}
+
 function renderMonthTabs() {
   const tabs = document.getElementById('monthTabs');
   if (!allBills.length) {
     tabs.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:4px">ยังไม่มีบิล</div>';
     return;
   }
-  const sortedBills = [...allBills].sort((a, b) => new Date(b.issued_at) - new Date(a.issued_at));
+  const sortedBills = [...allBills].sort((a, b) => monthSortKey(b) - monthSortKey(a));
   tabs.innerHTML = sortedBills.map(b => {
     const isPending = b.status==='pending' || b.status==='partial';
     const isActive  = currentBill && currentBill.id === b.id;
