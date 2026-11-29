@@ -256,6 +256,10 @@ let realtimeRetryCount = 0;
 let slipFile = null;
 let billsOffset = 0;
 let billsHasMore = false;
+let renderedBillId = null;   // บิลที่กำลังแสดงอยู่บนหน้าจอ (ใช้ตัดสินว่าต้องเก็บ/ล้างฟอร์ม)
+let submitting = false;      // กันกดส่งซ้ำ + กันปุ่มกลับมาใช้ได้ตอนหน้า re-render
+let polling = false;         // กัน poll ซ้อนกัน
+let dormSettings = null;     // cache ข้อมูลหอพักจาก DB
 
 // Login rate-limit (client-side; complement to server)
 const LOGIN_LOCK_KEY = 'login_lockout';
@@ -270,6 +274,22 @@ const _nf = new Intl.NumberFormat('th-TH', { minimumFractionDigits: 2 });
 const fmt = n => _nf.format(parseFloat(n) || 0);
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
   .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+
+// ปัดเศษเป็น 2 ตำแหน่ง กัน floating point (0.1+0.2 = 0.30000000000000004)
+const round2 = n => Math.round(((parseFloat(n) || 0) + Number.EPSILON) * 100) / 100;
+
+// แปลงค่าเป็น Date ที่ใช้ได้ (ถ้าไม่ valid คืน null)
+const toDate = v => {
+  if (!v) return null;
+  const d = new Date(v);
+  return isNaN(d) ? null : d;
+};
+
+// กัน request ค้าง — ถ้าเกินเวลาให้ reject
+const withTimeout = (p, ms) => Promise.race([
+  p,
+  new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))
+]);
 
 // Sanitize URL — block javascript:, data: (except images), etc.
 function safeUrl(u) {
@@ -348,25 +368,30 @@ function stopPolling() {
 }
 
 async function pollBillUpdates() {
-  if (!currentTenant || document.visibilityState !== 'visible') return;
+  if (!currentTenant || document.visibilityState !== 'visible' || polling) return;
+  polling = true;
   try {
-    // ดึงเฉพาะ status + updated_at ของทุกบิล (เบามาก)
+    // ดึงช่วงเดียวกับที่โหลดอยู่ในหน้าจอ (เรียงใหม่→เก่า) — ไม่ดึงบิลทั้งหมด
+    // เพื่อไม่ให้บิลเก่าที่ยังไม่ได้กด "โหลดเพิ่ม" ถูกนับว่าเป็น "บิลใหม่" ทุกรอบ
+    const windowSize = Math.max(BILLS_PAGE_SIZE, allBills.length);
     const { data, error } = await sb.from('bills')
       .select('id,status,total')
-      .eq('tenant_id', currentTenant.id);
+      .eq('tenant_id', currentTenant.id)
+      .order('issued_at', { ascending: false })
+      .limit(windowSize);
     if (error || !data) return;
 
-    let changed = false;
+    let needReload = false;     // มีบิลใหม่ หรือมีบิลถูกลบ
+    let hasNewBill = false;
+    let statusChanged = false;
+    let currentChanged = false; // บิลที่กำลังดูอยู่เปลี่ยน
+
     data.forEach(fresh => {
       const idx = allBills.findIndex(b => b.id === fresh.id);
-      if (idx === -1) {
-        // มีบิลใหม่ที่ยังไม่อยู่ใน list
-        changed = true;
-        return;
-      }
+      if (idx === -1) { needReload = true; hasNewBill = true; return; }
       const old = allBills[idx];
       if (old.status !== fresh.status || old.total !== fresh.total) {
-        changed = true;
+        statusChanged = true;
         // โชว์ toast ถ้า status เปลี่ยนเป็น confirmed
         if (old.status !== 'confirmed' && fresh.status === 'confirmed') {
           showToast('✅ เจ้าของหอยืนยันรับชำระแล้ว!', 'ok');
@@ -375,18 +400,36 @@ async function pollBillUpdates() {
         }
         allBills[idx] = { ...old, ...fresh };
         invalidateBill(fresh.id);
+        if (currentBill?.id === fresh.id) currentChanged = true;
       }
     });
 
-    if (changed) {
-      // ถ้าบิลที่กำลังดูเปลี่ยน → reload detail
-      if (currentBill?.id) await selectBill(currentBill.id);
+    // ถ้าข้อมูลครบทั้งหมดแล้ว (ไม่เต็มหน้า) แต่บิลในเครื่องหายไปจาก DB = ถูกลบ
+    if (data.length < windowSize) {
+      const freshIds = new Set(data.map(b => b.id));
+      if (allBills.some(b => !freshIds.has(b.id))) needReload = true;
+    }
+
+    if (needReload) {
+      if (hasNewBill) {
+        showToast('📋 มีบิลใหม่จากเจ้าของหอ!', 'info');
+        document.getElementById('newBillMsg').textContent = 'มีบิลใหม่จากเจ้าของหอ! กรุณาตรวจสอบ';
+        document.getElementById('newBillBanner').style.display = 'flex';
+      }
+      await loadAllBills({ keep: allBills.length + 1, preserve: true });
+    }
+    // บิลที่กำลังดูเปลี่ยนจริง → โหลดรายละเอียดใหม่ (renderBill จะเก็บค่าในฟอร์มไว้ให้)
+    if (currentChanged && currentBill?.id && allBills.some(b => b.id === currentBill.id)) {
+      await selectBill(currentBill.id);
+    }
+    if (needReload || statusChanged) {
       renderMonthTabs();
-      // ปรับ polling rate ถ้าสถานะเปลี่ยน
-      startPolling();
+      startPolling(); // ปรับ interval ตามสถานะใหม่
     }
   } catch(e) {
     console.warn('Poll failed:', e);
+  } finally {
+    polling = false;
   }
 }
 
@@ -509,20 +552,46 @@ function showBillScreen() {
 
   loadAllBills().then(() => startPolling());
   startRealtime();
+  // โหลดข้อมูลหอพักล่วงหน้า เพื่อให้ใบเสร็จเปิดได้ทันที
+  loadDormSettings().catch(() => {});
+}
+
+// ============================================================
+// DORM SETTINGS — อ่านจากตาราง dorm_settings (ถ้ามี) ถ้าไม่มีใช้ localStorage เดิม
+// ============================================================
+async function loadDormSettings() {
+  if (dormSettings) return dormSettings;
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem('dorm_settings') || '{}') || {}; } catch(e) {}
+  try {
+    const { data, error } = await withTimeout(
+      sb.from('dorm_settings').select('*').limit(1).maybeSingle(), 3000
+    );
+    if (!error && data) {
+      dormSettings = { ...local, ...data };
+      return dormSettings;
+    }
+  } catch(e) { /* ตารางยังไม่มี / เน็ตช้า → ใช้ค่า local ไปก่อน (ไม่ cache เพื่อให้ลองใหม่ครั้งหน้า) */ }
+  return local;
 }
 
 // ============================================================
 // LOAD BILLS — paginated
+// opts.keep     = จำนวนบิลขั้นต่ำที่ต้องโหลด (ใช้ตอนรีโหลดแล้วไม่อยากให้หน้าที่กด "โหลดเพิ่ม" หาย)
+// opts.preserve = ถ้าบิลที่กำลังดูอยู่ยังอยู่ ไม่ต้อง re-render / ไม่ต้องสลับไปบิลค้างชำระ
 // ============================================================
-async function loadAllBills() {
+async function loadAllBills({ keep = BILLS_PAGE_SIZE, preserve = false } = {}) {
+  const size = Math.max(BILLS_PAGE_SIZE, keep);
   billsOffset = 0;
   const { data, error } = await sb.from('bills')
     .select('id,tenant_id,room,tenant_name,month_label,total,status,issued_at')
     .eq('tenant_id', currentTenant.id)
     .order('issued_at', { ascending: false })
-    .range(0, BILLS_PAGE_SIZE - 1);
+    .range(0, size - 1);
 
   if (error) {
+    // รีโหลดเงียบๆ จากเบื้องหลัง: อย่าทับหน้าจอที่ผู้ใช้กำลังใช้ด้วยหน้า error
+    if (preserve && allBills.length) { billsOffset = allBills.length; return; }
     document.getElementById('bill-content').innerHTML =
       `<div class="empty"><div style="font-size:40px;margin-bottom:10px;opacity:.3">⚠️</div>
        <div style="font-family:'Prompt',sans-serif;font-size:17px;margin-bottom:6px">โหลดข้อมูลไม่ได้</div>
@@ -533,17 +602,21 @@ async function loadAllBills() {
 
   allBills = data || [];
   billsOffset = allBills.length;
-  billsHasMore = allBills.length === BILLS_PAGE_SIZE;
+  billsHasMore = allBills.length === size;
   document.getElementById('loadMoreBtn').style.display = billsHasMore ? 'block' : 'none';
   renderMonthTabs();
 
   if (!allBills.length) {
+    currentBill = null; currentPays = []; renderedBillId = null;
     document.getElementById('bill-content').innerHTML =
       `<div class="empty"><div style="font-size:40px;margin-bottom:10px;opacity:.3">📭</div>
        <div style="font-family:'Prompt',sans-serif;font-size:17px;margin-bottom:6px">ยังไม่มีบิล</div>
        <div style="font-size:13px">รอรับบิลจากผู้ดูแลหอพัก</div></div>`;
     return;
   }
+
+  // บิลที่กำลังดูอยู่ยังอยู่ → ไม่แตะหน้าจอ (ไม่ล้างฟอร์มที่ผู้ใช้กำลังกรอก)
+  if (preserve && currentBill && allBills.some(b => b.id === currentBill.id)) return;
 
   const active = allBills.find(b => b.status==='pending' || b.status==='partial') || allBills[0];
   await selectBill(active.id);
@@ -672,9 +745,47 @@ function amtRow(name, detail, amount, cls) {
   return `<div class="amt-row"><div class="al"><span class="an">${esc(name)}</span><span class="ad">${esc(detail)}</span></div><span class="ap ${cls}">${fmt(amount)} บาท</span></div>`;
 }
 
+// เก็บค่าที่ผู้ใช้กรอกไว้ในฟอร์มแจ้งชำระ ก่อน re-render
+function captureForm() {
+  const a = document.getElementById('pay-amount');
+  const n = document.getElementById('pay-note');
+  if (!a || !n) return null;
+  const ae = document.activeElement;
+  return {
+    amount: a.value,
+    amountChanged: a.value !== a.defaultValue,   // ผู้ใช้แก้จากค่าเริ่มต้น (ยอดค้าง) หรือยัง
+    note: n.value,
+    focus: ae === a ? 'pay-amount' : (ae === n ? 'pay-note' : null),
+    caret: ae === n ? [n.selectionStart, n.selectionEnd] : null
+  };
+}
+
+function restoreForm(keep, remaining) {
+  if (!keep) return;
+  const a = document.getElementById('pay-amount');
+  const n = document.getElementById('pay-note');
+  if (a && keep.amountChanged) {
+    const v = parseFloat(keep.amount);
+    // ถ้ายอดค้างลดลงระหว่างนั้น อย่าให้ค่าที่กรอกเกินยอดค้างใหม่
+    a.value = (isFinite(v) && v > remaining) ? remaining : keep.amount;
+  }
+  if (n) n.value = keep.note;
+  if (keep.focus) {
+    const el = document.getElementById(keep.focus);
+    if (el) {
+      el.focus();
+      if (keep.caret && el === n) { try { n.setSelectionRange(keep.caret[0], keep.caret[1]); } catch(e) {} }
+    }
+  }
+}
+
 function renderBill(b, pays) {
-  const verifiedTotal = pays.filter(p => p.status==='verified').reduce((s,p) => s+(p.amount||0), 0);
-  const remaining     = Math.max(0, (b.total||0) - verifiedTotal);
+  // re-render บิลเดิม (เช่น status เปลี่ยน) → เก็บฟอร์ม/สลิปที่เลือกไว้ ; สลับบิล → ล้างตามปกติ
+  const sameBill = renderedBillId === b.id;
+  const keep = sameBill ? captureForm() : null;
+
+  const verifiedTotal = round2(pays.filter(p => p.status==='verified').reduce((s,p) => s+(parseFloat(p.amount)||0), 0));
+  const remaining     = Math.max(0, round2((b.total||0) - verifiedTotal));
   const [pcls, ptxt]  = PILL_MAP[b.status] || ['hp-pending', esc(b.status||'')];
 
   const parts = [];
@@ -766,12 +877,50 @@ function renderBill(b, pays) {
   document.querySelectorAll('[data-slip]').forEach(img => {
     img.addEventListener('click', () => window.open(img.dataset.slip, '_blank', 'noopener'));
   });
-  slipFile = null;
+
+  // --- คืนสถานะฟอร์ม ---
+  renderedBillId = b.id;
+  if (!sameBill) {
+    slipFile = null;                                  // สลับไปบิลอื่น → ล้างสลิปที่เลือกไว้
+  } else if (slipFile && document.getElementById('uploadZone')) {
+    showSlipPreview(slipFile);                        // บิลเดิม ฟอร์มยังอยู่ → แสดงสลิปที่เลือกไว้ต่อ
+  } else {
+    slipFile = null;                                  // ฟอร์มหายไปแล้ว (เช่น ยืนยันแล้ว) → ไม่ต้องเก็บ
+  }
+  restoreForm(keep, remaining);
+  if (submitting) {
+    // กำลังส่งอยู่แต่หน้าถูกวาดใหม่ → ปุ่มใหม่ต้องถูกล็อกด้วย ไม่งั้นกดส่งซ้ำได้
+    const pb = document.getElementById('submitPayBtn');
+    if (pb) { pb.disabled = true; pb.textContent = 'กำลังส่ง...'; }
+  }
 }
 
 // ============================================================
 // SLIP UPLOAD
 // ============================================================
+function showSlipPreview(f) {
+  const r = new FileReader();
+  r.onload = ev => {
+    const ph = document.getElementById('uploadPlaceholder');
+    const img = document.getElementById('slipPreview');
+    const zone = document.getElementById('uploadZone');
+    if (!ph || !img || !zone) return; // ฟอร์มถูกวาดใหม่/หายไปก่อนอ่านไฟล์เสร็จ
+    ph.style.display = 'none';
+    img.onerror = () => {
+      // HEIC หรือ format ที่ browser แสดงไม่ได้ — แสดง placeholder แทน
+      img.style.display = 'none';
+      ph.innerHTML = `<div style="font-size:28px;margin-bottom:6px">✅</div>
+        <div style="font-size:13px;color:var(--ok);font-weight:700">เลือกรูปแล้ว: ${esc(f.name)}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:3px">${(f.size/1024/1024).toFixed(2)} MB</div>`;
+      ph.style.display = 'block';
+    };
+    img.src = ev.target.result; img.style.display = 'block';
+    zone.classList.add('has');
+  };
+  r.onerror = () => alert('อ่านไฟล์ไม่ได้ กรุณาลองรูปอื่น');
+  r.readAsDataURL(f);
+}
+
 function handleSlip(e) {
   const f = e.target.files[0]; if (!f) return;
   // ยอมรับทุก image type (รวม HEIC จาก iPhone) — เดี๋ยวจะ compress ลงเป็น JPEG ก่อนอัพ
@@ -784,26 +933,8 @@ function handleSlip(e) {
     alert('รูปใหญ่เกิน 15MB กรุณาเลือกรูปที่เล็กกว่า'); e.target.value = ''; return;
   }
   slipFile = f;
-
   // แสดง preview (HEIC แสดงไม่ได้ใน <img> แต่อัพได้ — จะ compress เป็น JPEG ก่อน)
-  const r = new FileReader();
-  r.onload = ev => {
-    document.getElementById('uploadPlaceholder').style.display = 'none';
-    const img = document.getElementById('slipPreview');
-    img.onerror = () => {
-      // HEIC หรือ format ที่ browser แสดงไม่ได้ — แสดง placeholder แทน
-      img.style.display = 'none';
-      const ph = document.getElementById('uploadPlaceholder');
-      ph.innerHTML = `<div style="font-size:28px;margin-bottom:6px">✅</div>
-        <div style="font-size:13px;color:var(--ok);font-weight:700">เลือกรูปแล้ว: ${esc(f.name)}</div>
-        <div style="font-size:11px;color:var(--muted);margin-top:3px">${(f.size/1024/1024).toFixed(2)} MB</div>`;
-      ph.style.display = 'block';
-    };
-    img.src = ev.target.result; img.style.display = 'block';
-    document.getElementById('uploadZone').classList.add('has');
-  };
-  r.onerror = () => alert('อ่านไฟล์ไม่ได้ กรุณาลองรูปอื่น');
-  r.readAsDataURL(f);
+  showSlipPreview(f);
 }
 
 // ============================================================
@@ -863,13 +994,15 @@ async function compressImage(file, maxDim = 1600, quality = 0.85) {
 // SUBMIT PAYMENT — compress + better errors + retry-friendly
 // ============================================================
 async function submitPayment(billId, maxRemaining) {
-  const amount = parseFloat(document.getElementById('pay-amount').value);
+  if (submitting) return;
+  const amount = round2(document.getElementById('pay-amount').value);
   const note   = document.getElementById('pay-note').value.trim().substring(0, 200);
 
   if (!amount || amount <= 0) { alert('กรุณากรอกจำนวนเงินที่ถูกต้อง'); return; }
-  if (amount > maxRemaining + 0.01) { alert(`ยอดต้องไม่เกินค้างชำระ ${fmt(maxRemaining)} บาท`); return; }
+  if (amount > maxRemaining) { alert(`ยอดต้องไม่เกินค้างชำระ ${fmt(maxRemaining)} บาท`); return; }
   if (!slipFile) { alert('กรุณาแนบสลิปการโอนเงิน'); return; }
 
+  submitting = true;
   const btn = document.getElementById('submitPayBtn');
   btn.disabled = true; btn.textContent = 'กำลังย่อรูป...';
 
@@ -895,7 +1028,7 @@ async function submitPayment(billId, maxRemaining) {
     }
 
     // 3. Upload (ใช้ชื่อไฟล์ที่ปลอดภัย ไม่มีภาษาไทย/อักขระพิเศษ)
-    btn.textContent = 'กำลังอัปโหลด...';
+    const upBtn = document.getElementById('submitPayBtn'); if (upBtn) upBtn.textContent = 'กำลังอัปโหลด...';
     const ext = 'jpg'; // หลัง compress = jpg เสมอ (ถ้าไม่ compress ใช้ jpg ได้เพราะ Supabase ไม่ตรวจ)
     const safeBillId = String(billId).replace(/[^a-zA-Z0-9-]/g, '');
     const path = `slips/${safeBillId}_${Date.now()}_${Math.random().toString(36).slice(2,8)}.${ext}`;
@@ -930,7 +1063,7 @@ async function submitPayment(billId, maxRemaining) {
     const slipUrl = sb.storage.from('slips').getPublicUrl(path).data.publicUrl;
 
     // 4. Insert payment
-    btn.textContent = 'กำลังบันทึก...';
+    const saveBtn = document.getElementById('submitPayBtn'); if (saveBtn) saveBtn.textContent = 'กำลังบันทึก...';
     const { error: payErr } = await sb.from('payments').insert({
       bill_id: billId, amount, slip_url: slipUrl, note, status: 'pending_verify'
     });
@@ -968,7 +1101,10 @@ async function submitPayment(billId, maxRemaining) {
     console.error('Submit payment error:', e);
     alert(e.message || 'เกิดข้อผิดพลาด กรุณาลองใหม่');
   } finally {
-    btn.disabled = false; btn.innerHTML = '📤 ส่งหลักฐานการชำระ';
+    submitting = false;
+    // หา element ใหม่ทุกครั้ง — หน้าอาจถูกวาดใหม่ระหว่างส่ง ปุ่มเดิมอาจหลุดจาก DOM แล้ว
+    const endBtn = document.getElementById('submitPayBtn');
+    if (endBtn) { endBtn.disabled = false; endBtn.innerHTML = '📤 ส่งหลักฐานการชำระ'; }
   }
 }
 
@@ -985,7 +1121,8 @@ function startRealtime() {
         showToast('📋 มีบิลใหม่จากเจ้าของหอ!', 'info');
         document.getElementById('newBillMsg').textContent = 'มีบิลใหม่จากเจ้าของหอ! กรุณาตรวจสอบ';
         document.getElementById('newBillBanner').style.display = 'flex';
-        await loadAllBills();
+        // อัปเดตรายการเดือน โดยไม่ดึงผู้ใช้ออกจากบิล/ฟอร์มที่กำลังใช้อยู่
+        await loadAllBills({ keep: allBills.length + 1, preserve: true });
       })
     .on('postgres_changes', { event:'UPDATE', schema:'public', table:'bills', filter:'tenant_id=eq.'+currentTenant.id },
       async payload => {
@@ -1068,6 +1205,7 @@ function logout() {
   stopPolling();
   currentTenant = null; currentBill = null; allBills = []; currentPays = []; billDetailCache = {};
   billsOffset = 0; billsHasMore = false;
+  renderedBillId = null; slipFile = null; submitting = false; polling = false;
   localStorage.removeItem('saved_tenant');
   sessionStorage.removeItem('saved_tenant');
   document.getElementById('screen-bill').style.display = 'none';
@@ -1086,63 +1224,82 @@ function genReceiptNo(billId) {
   return String((hash%9000)+1000).padStart(4,'0');
 }
 
-// แปลงตัวเลขเป็นข้อความไทย — รองรับถึงล้าน
-function numToThaiText(num) {
-  num = Math.round(parseFloat(num) || 0);
-  if (num === 0) return 'ศูนย์บาทถ้วน';
+// แปลงจำนวนเงินเป็นข้อความไทย — รองรับถึงหลักล้านขึ้นไป และสตางค์
+// กฎ "เอ็ด": หลักหน่วยเป็น 1 และมีหลักที่สูงกว่านำหน้า (11, 101, 1001, 1,000,001)
+function numToThaiText(amount) {
+  const cents = Math.round(Math.max(0, parseFloat(amount) || 0) * 100);
+  if (cents === 0) return 'ศูนย์บาทถ้วน';
+  const baht = Math.floor(cents / 100);
+  const satang = cents % 100;
 
   const ones = ['','หนึ่ง','สอง','สาม','สี่','ห้า','หก','เจ็ด','แปด','เก้า'];
-  const positions = ['','สิบ','ร้อย','พัน','หมื่น','แสน','ล้าน'];
+  const positions = ['','สิบ','ร้อย','พัน','หมื่น','แสน'];
 
-  function readGroup(n) {
-    // อ่านตัวเลข 1-999999
+  // อ่านเลข 1–999,999 ; hasHigher = มีกลุ่ม "ล้าน" นำหน้าอยู่
+  function readGroup(n, hasHigher) {
     if (n === 0) return '';
-    let result = '';
     const s = String(n);
     const len = s.length;
+    let out = '';
     for (let i = 0; i < len; i++) {
       const d = parseInt(s[i], 10);
       const pos = len - 1 - i; // 0=หน่วย, 1=สิบ, ...
       if (d === 0) continue;
       if (pos === 0) {
-        // หลักหน่วย
-        if (d === 1 && len > 1 && s[len-2] !== '0') result += 'เอ็ด';
-        else result += ones[d];
+        out += (d === 1 && (len > 1 || hasHigher)) ? 'เอ็ด' : ones[d];
       } else if (pos === 1) {
-        // หลักสิบ
-        if (d === 1) result += 'สิบ';
-        else if (d === 2) result += 'ยี่สิบ';
-        else result += ones[d] + 'สิบ';
+        out += d === 1 ? 'สิบ' : (d === 2 ? 'ยี่สิบ' : ones[d] + 'สิบ');
       } else {
-        result += ones[d] + positions[pos];
+        out += ones[d] + positions[pos];
       }
     }
-    return result;
+    return out;
+  }
+
+  function readNumber(n) {
+    if (n >= 1000000) {
+      return readNumber(Math.floor(n / 1000000)) + 'ล้าน' + readGroup(n % 1000000, true);
+    }
+    return readGroup(n, false);
   }
 
   let text = '';
-  if (num >= 1000000) {
-    const millions = Math.floor(num / 1000000);
-    text += readGroup(millions) + 'ล้าน';
-    num = num % 1000000;
-  }
-  if (num > 0) text += readGroup(num);
-
-  return text + 'บาทถ้วน';
+  if (baht > 0) text += readNumber(baht) + 'บาท';
+  text += satang > 0 ? readNumber(satang) + 'สตางค์' : 'ถ้วน';
+  return text;
 }
 
-function openReceipt(bill, payments) {
-  // PRELOAD libs ทันทีที่เปิด modal — ตอน user กดดาวน์โหลดจะพร้อมใช้แล้ว
-  preloadPdfLibs();
+// วันที่ออกใบเสร็จ: ใช้วันที่ยืนยันรับชำระ (ไม่ใช่ "ตอนนี้") เพื่อให้เปิดกี่ครั้งก็ได้เลขที่/วันที่เดิม
+function receiptDate(bill, payments) {
+  const verified = (payments || []).filter(p => p.status === 'verified');
+  const latestVerified = verified
+    .map(p => toDate(p.verified_at) || toDate(p.paid_at))
+    .filter(Boolean)
+    .sort((a, b) => b - a)[0];
+  return toDate(bill.confirmed_at) || latestVerified || toDate(bill.issued_at) || new Date();
+}
 
-  const now  = new Date(), receiptNo = genReceiptNo(bill.id);
-  let dorm = {};
-  try { dorm = JSON.parse(localStorage.getItem('dorm_settings')||'{}'); } catch(e) {}
-  const dormName=dorm.name||'หอพัก',dormAddress=dorm.address||'',dormPhone=dorm.phone||'',dormOwner=dorm.owner||'',dormSigner=dorm.signer||dormOwner||'';
+// เลขผู้เสียภาษี 13 หลัก (รองรับขีด/เว้นวรรค) — ใช้ตรวจ fallback กรณีข้อมูลเก่าเก็บไว้ในช่อง owner
+const looksLikeTaxId = s => /^[\d\s-]+$/.test(String(s||'').trim()) && String(s||'').replace(/\D/g,'').length === 13;
+
+async function openReceipt(bill, payments) {
+  // PRELOAD libs ทันทีที่เปิด modal — ตอน user กดดาวน์โหลดจะพร้อมใช้แล้ว
+  preloadPdfLibs().catch(() => {});
+
+  const dorm = await loadDormSettings();
+  const rd = receiptDate(bill, payments);
+  const issued = toDate(bill.issued_at) || rd;
+  const receiptNo = genReceiptNo(bill.id);
+
+  const dormName = dorm.name || 'หอพัก', dormAddress = dorm.address || '', dormPhone = dorm.phone || '';
+  const dormTaxId  = dorm.tax_id || dorm.taxId || (looksLikeTaxId(dorm.owner) ? dorm.owner : '');
+  const dormOwner  = looksLikeTaxId(dorm.owner) ? '' : (dorm.owner || '');
+  const dormSigner = dorm.signer || dormOwner || '';
   const tenant = currentTenant||{};
-  const dateStr = now.toLocaleDateString('th-TH',{day:'2-digit',month:'2-digit',year:'numeric'});
-  const fullReceiptNo = 'RC'+now.getFullYear()+String(now.getMonth()+1).padStart(2,'0')+receiptNo;
-  const invNo = 'INV'+now.getFullYear()+String(now.getMonth()+1).padStart(2,'0')+receiptNo;
+  const ym = d => d.getFullYear() + String(d.getMonth()+1).padStart(2,'0');
+  const dateStr = rd.toLocaleDateString('th-TH',{day:'2-digit',month:'2-digit',year:'numeric'});
+  const fullReceiptNo = 'RC' + ym(rd) + receiptNo;
+  const invNo = 'INV' + ym(issued) + receiptNo;
 
   const rowItems = [];
   if(bill.rent  >0) rowItems.push([`ค่าเช่าห้อง (Room rate) ${esc(bill.room)} เดือน ${esc(bill.month_label)}`, bill.rent]);
@@ -1177,7 +1334,7 @@ function openReceipt(bill, payments) {
       <div style="flex:1">
         <div style="font-weight:800;font-size:15px">${esc(dormName)}</div>
         ${dormAddress?`<div style="font-size:12px;margin-top:2px">${esc(dormAddress)}</div>`:''}
-        ${dormOwner?`<div style="font-size:12px">เลขประจำตัวผู้เสียภาษี ${esc(dormOwner)}</div>`:''}
+        ${dormTaxId?`<div style="font-size:12px">เลขประจำตัวผู้เสียภาษี ${esc(dormTaxId)}</div>`:''}
         ${dormPhone?`<div style="font-size:12px">โทร. ${esc(dormPhone)}</div>`:''}
         <div style="margin-top:8px">
           <span style="font-weight:800">ลูกค้า (Customer)</span>
